@@ -1,98 +1,134 @@
-name: Unzip & Build APK
+name: Build Mahakaal Camera Pro APK (Auto ZIP + Capacitor + Gradle)
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build-from-zip:
+  build-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find and Unzip Project
-        id: unzip
-        run: |
-          set -e
-          ZIP_FILE=$(ls -1t -- *.zip 2>/dev/null | head -n 1)
-          if [ -z "$ZIP_FILE" ]; then
-            echo "Repo root me koi .zip file nahi mili."
-            exit 1
-          fi
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
 
-          echo "Found ZIP: $ZIP_FILE"
-          rm -rf extracted
-          mkdir -p extracted
-          unzip -oq "$ZIP_FILE" -d extracted
-
-          SETTINGS_PATH=$(find extracted -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1)
-          if [ -z "$SETTINGS_PATH" ]; then
-            echo "ZIP ke andar settings.gradle.kts nahi mila."
-            exit 1
-          fi
-
-          PROJECT_DIR=$(dirname "$SETTINGS_PATH")
-          echo "Project Dir: $PROJECT_DIR"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-
-      - name: Auto-Fix SettingsStore Quote Bug (if old v3 ZIP)
-        run: |
-          set -e
-          python3 - "${{ steps.unzip.outputs.project_dir }}" << 'PYEOF'
-          import pathlib, re, sys
-
-          target = pathlib.Path(sys.argv[1]) / "app/src/main/java/com/opticam/geminibridge/core/SettingsStore.kt"
-          if target.exists():
-              txt = target.read_text(encoding="utf-8")
-              if 'Regex("' in txt:
-                  fixed_fn = (
-                      "    fun sanitizeApiKey(raw: String): String {\n"
-                      "        return raw.filter { ch ->\n"
-                      "            !ch.isWhitespace() &&\n"
-                      "                ch != '\\u200B' &&\n"
-                      "                ch != '\\u200C' &&\n"
-                      "                ch != '\\u200D' &&\n"
-                      "                ch != '\\uFEFF' &&\n"
-                      "                ch != '\"' &&\n"
-                      "                ch != '\\'' &&\n"
-                      "                ch != '`'\n"
-                      "        }.trim()\n"
-                      "    }"
-                  )
-                  new_txt, count = re.subn(
-                      r"    fun sanitizeApiKey\(raw: String\): String \{.*?\n    \}",
-                      lambda _: fixed_fn,
-                      txt,
-                      count=1,
-                      flags=re.DOTALL,
-                  )
-                  if count == 1:
-                      target.write_text(new_txt, encoding="utf-8")
-                      print("Auto-patched SettingsStore.kt successfully.")
-          PYEOF
-
-      - name: Set up JDK 17
+      - name: Setup Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
-          java-version: '17'
           distribution: 'temurin'
+          java-version: '17'
 
-      - name: Setup Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Build Debug APK
-        working-directory: ${{ steps.unzip.outputs.project_dir }}
-        run: gradle assembleDebug --console=plain
+      - name: Extract ZIP (if present) & Detect Project Type
+        id: detect
+        shell: bash
+        run: |
+          set -e
+          WORKDIR="$GITHUB_WORKSPACE/build_src"
+          rm -rf "$WORKDIR"
+          mkdir -p "$WORKDIR"
+
+          # Find the newest .zip file in repo root (if uploaded as ZIP)
+          ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
+
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found ZIP: $ZIP_FILE"
+            unzip -q -o "$ZIP_FILE" -d "$WORKDIR"
+          else
+            echo "No ZIP found in repo root; using repository files directly."
+            cp -a . "$WORKDIR" 2>/dev/null || true
+          fi
+
+          # Detect Capacitor/React project (package.json) OR Native Gradle project (settings.gradle / settings.gradle.kts)
+          PKG_JSON=$(find "$WORKDIR" -maxdepth 3 -name "package.json" | head -n 1 || true)
+          GRADLE_SETTINGS=$(find "$WORKDIR" -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1 || true)
+
+          if [ -n "$PKG_JSON" ]; then
+            PROJ_DIR=$(dirname "$PKG_JSON")
+            echo "Detected Capacitor/React Web-to-APK project at: $PROJ_DIR"
+            echo "project_type=capacitor" >> "$GITHUB_OUTPUT"
+            echo "project_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
+          elif [ -n "$GRADLE_SETTINGS" ]; then
+            PROJ_DIR=$(dirname "$GRADLE_SETTINGS")
+            echo "Detected Native Android Gradle project at: $PROJ_DIR"
+            echo "project_type=gradle" >> "$GITHUB_OUTPUT"
+            echo "project_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
+          else
+            echo "ERROR: Neither package.json nor settings.gradle(.kts) found!"
+            ls -la "$WORKDIR"
+            exit 1
+          fi
+
+      - name: Build Capacitor + React Android APK
+        if: steps.detect.outputs.project_type == 'capacitor'
+        env:
+          VITE_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        shell: bash
+        run: |
+          set -e
+          cd "${{ steps.detect.outputs.project_dir }}"
+
+          echo "Installing npm packages..."
+          npm install --legacy-peer-deps
+
+          echo "Building Vite production bundle..."
+          npm run build
+
+          echo "Preparing Capacitor Android platform..."
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+
+          if [ -f "android-patch/apply-android-config.mjs" ]; then
+            echo "Applying Android camera permissions & WebView patch..."
+            node android-patch/apply-android-config.mjs
+          fi
+
+          npx cap sync android
+
+          echo "Building Debug APK via Gradle..."
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+          mkdir -p "$GITHUB_WORKSPACE/release-apk"
+          APK_PATH=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          cp "$APK_PATH" "$GITHUB_WORKSPACE/release-apk/Mahakaal-Camera-Pro-v2.0.apk"
+          echo "APK ready at: $GITHUB_WORKSPACE/release-apk/Mahakaal-Camera-Pro-v2.0.apk"
+
+      - name: Build Native Gradle Android APK
+        if: steps.detect.outputs.project_type == 'gradle'
+        shell: bash
+        run: |
+          set -e
+          cd "${{ steps.detect.outputs.project_dir }}"
+          if [ -f "gradlew" ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon
+          else
+            gradle assembleDebug --no-daemon
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/release-apk"
+          APK_PATH=$(find . -path "*/build/outputs/apk/*.apk" | head -n 1)
+          cp "$APK_PATH" "$GITHUB_WORKSPACE/release-apk/App-Debug.apk"
+          echo "APK ready at: $GITHUB_WORKSPACE/release-apk/App-Debug.apk"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OptiCam-Mahakaal-Pro-APK
-          path: ${{ steps.unzip.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
+          name: Mahakaal-Camera-Pro-APK
+          path: release-apk/*.apk
           retention-days: 30
