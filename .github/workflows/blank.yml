@@ -16,26 +16,63 @@ jobs:
       - name: Find and Unzip Project
         id: unzip
         run: |
+          set -e
           ZIP_FILE=$(ls -1t -- *.zip 2>/dev/null | head -n 1)
           if [ -z "$ZIP_FILE" ]; then
-            echo "Repo के root में कोई .zip फाइल नहीं मिली। पहले ZIP फाइल अपलोड करें।"
+            echo "Repo root me koi .zip file nahi mili."
             exit 1
           fi
 
           echo "Found ZIP: $ZIP_FILE"
           rm -rf extracted
           mkdir -p extracted
-          unzip -o "$ZIP_FILE" -d extracted
+          unzip -oq "$ZIP_FILE" -d extracted
 
           SETTINGS_PATH=$(find extracted -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1)
           if [ -z "$SETTINGS_PATH" ]; then
-            echo "ZIP के अंदर settings.gradle.kts नहीं मिला।"
+            echo "ZIP ke andar settings.gradle.kts nahi mila."
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$SETTINGS_PATH")
           echo "Project Dir: $PROJECT_DIR"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Auto-Fix SettingsStore Quote Bug (if old v3 ZIP)
+        run: |
+          set -e
+          python3 - "${{ steps.unzip.outputs.project_dir }}" << 'PYEOF'
+          import pathlib, re, sys
+
+          target = pathlib.Path(sys.argv[1]) / "app/src/main/java/com/opticam/geminibridge/core/SettingsStore.kt"
+          if target.exists():
+              txt = target.read_text(encoding="utf-8")
+              if 'Regex("' in txt:
+                  fixed_fn = (
+                      "    fun sanitizeApiKey(raw: String): String {\n"
+                      "        return raw.filter { ch ->\n"
+                      "            !ch.isWhitespace() &&\n"
+                      "                ch != '\\u200B' &&\n"
+                      "                ch != '\\u200C' &&\n"
+                      "                ch != '\\u200D' &&\n"
+                      "                ch != '\\uFEFF' &&\n"
+                      "                ch != '\"' &&\n"
+                      "                ch != '\\'' &&\n"
+                      "                ch != '`'\n"
+                      "        }.trim()\n"
+                      "    }"
+                  )
+                  new_txt, count = re.subn(
+                      r"    fun sanitizeApiKey\(raw: String\): String \{.*?\n    \}",
+                      lambda _: fixed_fn,
+                      txt,
+                      count=1,
+                      flags=re.DOTALL,
+                  )
+                  if count == 1:
+                      target.write_text(new_txt, encoding="utf-8")
+                      print("Auto-patched SettingsStore.kt successfully.")
+          PYEOF
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -50,12 +87,12 @@ jobs:
 
       - name: Build Debug APK
         working-directory: ${{ steps.unzip.outputs.project_dir }}
-        run: gradle assembleDebug --stacktrace
+        run: gradle assembleDebug --console=plain
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OptiCam-Gemini-Bridge-APK
+          name: OptiCam-Mahakaal-Pro-APK
           path: ${{ steps.unzip.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
