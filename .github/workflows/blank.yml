@@ -1,148 +1,91 @@
-name: Build Mahakaal Camera Pro APK (Auto ZIP + Capacitor + Gradle)
+
+name: Build Mahakaal Camera Pro APK
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '**'
+      - '.github/workflows/**'
 
 permissions:
   contents: read
 
 jobs:
   build-apk:
+    name: Build Debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Setup Java 17 (Temurin)
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
 
-      - name: Configure Pre-installed Android SDK (No deprecated tools package)
-        shell: bash
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Dependencies
         run: |
           set -e
-          ANDROID_SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          echo "ANDROID_HOME=$ANDROID_SDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_DIR" >> "$GITHUB_ENV"
-
-          SDKMANAGER=$(find "$ANDROID_SDK_DIR/cmdline-tools" -name "sdkmanager" 2>/dev/null | head -n 1 || true)
-          if [ -n "$SDKMANAGER" ]; then
-            echo "Using sdkmanager at: $SDKMANAGER"
-            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-            "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-          else
-            echo "Pre-installed Android SDK ready at $ANDROID_SDK_DIR"
+          if [ -f package.json ]; then
+            npm ci
           fi
 
-      - name: Extract ZIP (if present) & Detect Project Type
-        id: detect
-        shell: bash
+      - name: Prepare Web Build
         run: |
           set -e
-          WORKDIR="$GITHUB_WORKSPACE/build_src"
-          rm -rf "$WORKDIR"
-          mkdir -p "$WORKDIR"
-
-          # Find the newest .zip file in repo root (if uploaded as ZIP)
-          ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
-
-          if [ -n "$ZIP_FILE" ]; then
-            echo "Found ZIP: $ZIP_FILE"
-            unzip -q -o "$ZIP_FILE" -d "$WORKDIR"
-          else
-            echo "No ZIP found in repo root; using repository files directly."
-            cp -a . "$WORKDIR" 2>/dev/null || true
+          if [ -f package.json ]; then
+            npm run build --if-present
           fi
 
-          # Detect Capacitor/React project (package.json) OR Native Gradle project (settings.gradle / settings.gradle.kts)
-          PKG_JSON=$(find "$WORKDIR" -maxdepth 3 -name "package.json" | head -n 1 || true)
-          GRADLE_SETTINGS=$(find "$WORKDIR" -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1 || true)
-
-          if [ -n "$PKG_JSON" ]; then
-            PROJ_DIR=$(dirname "$PKG_JSON")
-            echo "Detected Capacitor/React Web-to-APK project at: $PROJ_DIR"
-            echo "project_type=capacitor" >> "$GITHUB_OUTPUT"
-            echo "project_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
-          elif [ -n "$GRADLE_SETTINGS" ]; then
-            PROJ_DIR=$(dirname "$GRADLE_SETTINGS")
-            echo "Detected Native Android Gradle project at: $PROJ_DIR"
-            echo "project_type=gradle" >> "$GITHUB_OUTPUT"
-            echo "project_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
+      - name: Locate Android Project
+        run: |
+          set -e
+          if [ -f build_src/gradlew ]; then
+            echo "ANDROID_DIR=build_src" >> $GITHUB_ENV
+          elif [ -f android/gradlew ]; then
+            echo "ANDROID_DIR=android" >> $GITHUB_ENV
+          elif [ -f gradlew ]; then
+            echo "ANDROID_DIR=." >> $GITHUB_ENV
           else
-            echo "ERROR: Neither package.json nor settings.gradle(.kts) found!"
-            ls -la "$WORKDIR"
+            echo "ERROR: Gradle wrapper not found"
             exit 1
           fi
 
-      - name: Build Capacitor + React Android APK
-        if: steps.detect.outputs.project_type == 'capacitor'
-        env:
-          VITE_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        shell: bash
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant Gradle Permission
+        run: chmod +x "$ANDROID_DIR/gradlew"
+
+      - name: Build Debug APK
         run: |
           set -e
-          cd "${{ steps.detect.outputs.project_dir }}"
+          cd "$ANDROID_DIR"
+          ./gradlew --no-daemon clean assembleDebug
 
-          echo "Installing npm packages..."
-          npm install --legacy-peer-deps
-
-          echo "Building Vite production bundle..."
-          npm run build
-
-          echo "Preparing Capacitor Android platform..."
-          if [ ! -d "android" ]; then
-            npx cap add android
-          fi
-
-          if [ -f "android-patch/apply-android-config.mjs" ]; then
-            echo "Applying Android camera permissions & WebView patch..."
-            node android-patch/apply-android-config.mjs
-          fi
-
-          npx cap sync android
-
-          echo "Building Debug APK via Gradle..."
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
-
-          mkdir -p "$GITHUB_WORKSPACE/release-apk"
-          APK_PATH=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
-          cp "$APK_PATH" "$GITHUB_WORKSPACE/release-apk/Mahakaal-Camera-Pro-v2.0.apk"
-          echo "APK ready at: $GITHUB_WORKSPACE/release-apk/Mahakaal-Camera-Pro-v2.0.apk"
-
-      - name: Build Native Gradle Android APK
-        if: steps.detect.outputs.project_type == 'gradle'
-        shell: bash
-        run: |
-          set -e
-          cd "${{ steps.detect.outputs.project_dir }}"
-          if [ -f "gradlew" ]; then
-            chmod +x gradlew
-            ./gradlew assembleDebug --no-daemon
-          else
-            gradle assembleDebug --no-daemon
-          fi
-
-          mkdir -p "$GITHUB_WORKSPACE/release-apk"
-          APK_PATH=$(find . -path "*/build/outputs/apk/*.apk" | head -n 1)
-          cp "$APK_PATH" "$GITHUB_WORKSPACE/release-apk/App-Debug.apk"
-          echo "APK ready at: $GITHUB_WORKSPACE/release-apk/App-Debug.apk"
-
-      - name: Upload APK Artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Mahakaal-Camera-Pro-APK
-          path: release-apk/*.apk
-          retention-days: 30
+          path: |
+            build_src/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
